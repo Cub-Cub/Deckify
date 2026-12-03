@@ -41,6 +41,12 @@ SOLOIST_WS_LISTEN = "127.0.0.1:0"
 # active device once, so the Deck is offered under this placeholder id and
 # activated locally when chosen.
 LOCAL_DEVICE_ID = "deckify-local"
+# Soloist tries to restore its saved login once, at startup, and does not
+# retry.  Started before the network is up (at boot or right after waking),
+# it stays logged out, so wait for Spotify to be reachable first.
+NETWORK_CHECK_HOST = ("apresolve.spotify.com", 443)
+NETWORK_WAIT_SECONDS = 60
+SOLOIST_LOGIN_WAIT_SECONDS = 20
 CACHE_DIR = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cache")
 SOLOIST_PID_FILE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "soloist.pid")
 SOLOIST_LOG_FILE = os.path.join(decky.DECKY_PLUGIN_LOG_DIR, "soloist.log")
@@ -285,6 +291,32 @@ def _soloist_version(binary: str = SOLOIST_BIN) -> str:
     return output.splitlines()[0] if output else "unknown"
 
 
+def _network_ready(address: tuple = NETWORK_CHECK_HOST) -> bool:
+    """True if Spotify's servers can be reached (DNS and TCP)."""
+    try:
+        with socket.create_connection(address, timeout=3):
+            return True
+    except OSError:
+        return False
+
+
+def _soloist_login_state(log_file: str = SOLOIST_LOG_FILE) -> bool | None:
+    """Login result Soloist wrote to its log: True, False, or None if not yet.
+
+    The log is truncated at each start, so it only covers the current run.
+    """
+    try:
+        with open(log_file, "r", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    if "logged in as" in text:
+        return True
+    if "login failed" in text:
+        return False
+    return None
+
+
 def _soloist_ctl(command: str, binary: str = SOLOIST_BIN, data_dir: str = SOLOIST_DATA_DIR) -> None:
     """Run ``soloist ctl <command>`` against the running daemon."""
     result = subprocess.run(
@@ -310,6 +342,7 @@ async def _exec(fn, *args, timeout=10):
 class Plugin:
     _process: subprocess.Popen | None = None
     _monitor_task: asyncio.Task | None = None
+    _boot_task: asyncio.Task | None = None
     _api_poll_task: asyncio.Task | None = None
     _settings: dict = {}
     _last_event: dict | None = None
@@ -352,12 +385,14 @@ class Plugin:
         if self._access_token:
             self._start_api_poll()
         if os.path.isfile(SOLOIST_BIN) and self._settings.get("soloist_api_key"):
-            await self.start_librespot()
+            # In the background: plugin loading must not wait for the network.
+            self._boot_task = asyncio.get_event_loop().create_task(self._start_when_online())
         else:
             decky.logger.info("Soloist not set up yet; not starting Spotify Connect")
 
     async def _unload(self):
         decky.logger.info("Deckify unloading")
+        await self._cancel_boot_task()
         await self._kill_soloist()
         await self._stop_dashboard()
         await self._stop_oauth_server()
@@ -366,6 +401,7 @@ class Plugin:
 
     async def _uninstall(self):
         decky.logger.info("Deckify uninstalling")
+        await self._cancel_boot_task()
         await self._kill_soloist()
         await self._stop_dashboard()
         await self._stop_oauth_server()
@@ -1002,6 +1038,49 @@ class Plugin:
         name = self._local_device_name().casefold()
         return next((d for d in devices if (d.get("name") or "").casefold() == name), None)
 
+    async def _wait_for_network(self, max_wait: float = NETWORK_WAIT_SECONDS) -> bool:
+        deadline = time.monotonic() + max_wait
+        while True:
+            if await _exec(_network_ready, timeout=10):
+                return True
+            if time.monotonic() >= deadline:
+                decky.logger.warning("Network still unreachable after %ds; starting anyway", max_wait)
+                return False
+            await asyncio.sleep(2)
+
+    async def _start_when_online(self):
+        try:
+            await self._wait_for_network()
+            await self.start_librespot()
+        except asyncio.CancelledError:
+            pass
+
+    async def _cancel_boot_task(self):
+        task = self._boot_task
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._boot_task = None
+
+    async def _restart_soloist_and_wait_for_login(self) -> bool:
+        decky.logger.info("Soloist is not logged in; restarting it")
+        await self.stop_librespot()
+        await self._wait_for_network()
+        if not (await self.start_librespot()).get("ok"):
+            return False
+        deadline = time.monotonic() + SOLOIST_LOGIN_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            state = await _exec(_soloist_login_state)
+            if state is not None:
+                decky.logger.info("Soloist login after restart: %s", "ok" if state else "failed")
+                return state
+            await asyncio.sleep(0.5)
+        decky.logger.warning("Soloist did not report a login result in time")
+        return False
+
     async def _activate_local_device(self, token: str) -> dict:
         """Make the Deck's Soloist the active Connect device.
 
@@ -1016,7 +1095,19 @@ class Plugin:
             await _exec(_soloist_ctl, "activate", timeout=20)
         except Exception as e:
             decky.logger.error("soloist ctl activate failed: %s", e)
-            return {"ok": False, "error": f"Could not activate this Deck: {e}"}
+            if "not logged in" not in str(e):
+                return {"ok": False, "error": f"Could not activate this Deck: {e}"}
+            # The saved login was not restored (usually: started while
+            # offline).  Restart Soloist so it tries again, then retry once.
+            if not await self._restart_soloist_and_wait_for_login():
+                return {"ok": False, "error": (
+                    "Spotify Connect could not log in. Check the Deck's network "
+                    "connection and your Soloist API key, then try again.")}
+            try:
+                await _exec(_soloist_ctl, "activate", timeout=20)
+            except Exception as e:
+                decky.logger.error("soloist ctl activate failed after restart: %s", e)
+                return {"ok": False, "error": f"Could not activate this Deck: {e}"}
         for _ in range(10):
             try:
                 data = await _exec(_spotify_api_request, "me/player/devices", token)
@@ -1793,6 +1884,7 @@ class Plugin:
                         "System wake detected (gap=%.0fs), restarting Soloist", elapsed,
                     )
                     await self._kill_soloist()
+                    await self._wait_for_network()
                     await self.start_librespot()
                     self._crash_timestamps.clear()
                     self._stable_start = time.time()

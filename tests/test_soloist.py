@@ -193,6 +193,94 @@ class LocalDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts, [None, {"device_id": "deck"}])
 
 
+class LoginRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    """Soloist started while offline stays logged out until restarted."""
+
+    def setUp(self):
+        self.plugin = main.Plugin()
+        self.plugin._settings = {**main.DEFAULT_SETTINGS, "device_name": "Gamer"}
+        self.plugin._process = Mock(poll=Mock(return_value=None))
+        self.enterContext(patch.object(main.decky, "logger", new=Mock()))
+        self.enterContext(patch.object(main.asyncio, "sleep", new=AsyncMock()))
+        self.enterContext(patch.object(main, "_spotify_api_request",
+                                       return_value={"devices": [{"id": "deck", "name": "Gamer"}]}))
+        self.ctl = self.enterContext(patch.object(main, "_soloist_ctl"))
+        self.restart = self.enterContext(patch.object(
+            self.plugin, "_restart_soloist_and_wait_for_login", new=AsyncMock(return_value=True)))
+
+    async def test_logged_out_soloist_is_restarted_and_activated(self):
+        self.ctl.side_effect = [RuntimeError("error: not logged in"), None]
+        result = await self.plugin._activate_local_device("token")
+        self.assertEqual(result, {"ok": True, "device_id": "deck"})
+        self.restart.assert_awaited_once()
+        self.assertEqual(self.ctl.call_count, 2)
+
+    async def test_failed_relogin_is_reported(self):
+        self.ctl.side_effect = RuntimeError("error: not logged in")
+        self.restart.return_value = False
+        result = await self.plugin._activate_local_device("token")
+        self.assertFalse(result["ok"])
+        self.assertIn("could not log in", result["error"])
+        self.assertEqual(self.ctl.call_count, 1)
+
+    async def test_other_ctl_errors_do_not_restart(self):
+        self.ctl.side_effect = RuntimeError("connection refused")
+        self.assertFalse((await self.plugin._activate_local_device("token"))["ok"])
+        self.restart.assert_not_awaited()
+
+    async def test_restart_waits_for_login_result_in_log(self):
+        plugin = main.Plugin()
+        plugin.stop_librespot = AsyncMock()
+        plugin.start_librespot = AsyncMock(return_value={"ok": True})
+        plugin._wait_for_network = AsyncMock(return_value=True)
+        with patch.object(main, "_soloist_login_state", side_effect=[None, None, True]):
+            self.assertTrue(await plugin._restart_soloist_and_wait_for_login())
+        plugin.stop_librespot.assert_awaited_once()
+        plugin.start_librespot.assert_awaited_once()
+        with patch.object(main, "_soloist_login_state", return_value=False):
+            self.assertFalse(await plugin._restart_soloist_and_wait_for_login())
+
+
+class NetworkWaitTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(main.decky, "logger", new=Mock()))
+        self.sleep = self.enterContext(patch.object(main.asyncio, "sleep", new=AsyncMock()))
+
+    async def test_boot_start_waits_until_spotify_is_reachable(self):
+        plugin = main.Plugin()
+        plugin.start_librespot = AsyncMock(return_value={"ok": True})
+        with patch.object(main, "_network_ready", side_effect=[False, False, True]) as ready:
+            await plugin._start_when_online()
+        self.assertEqual(ready.call_count, 3)
+        plugin.start_librespot.assert_awaited_once()
+
+    async def test_gives_up_waiting_after_the_limit(self):
+        plugin = main.Plugin()
+        with patch.object(main, "_network_ready", return_value=False):
+            self.assertFalse(await plugin._wait_for_network(max_wait=0))
+
+    def test_network_ready_uses_a_tcp_connection(self):
+        with patch.object(main.socket, "create_connection") as connect:
+            self.assertTrue(main._network_ready(("example.invalid", 443)))
+        with patch.object(main.socket, "create_connection", side_effect=OSError):
+            self.assertFalse(main._network_ready(("example.invalid", 443)))
+
+
+class LoginStateTests(unittest.TestCase):
+    def test_reads_login_result_from_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = os.path.join(directory, "soloist.log")
+            self.assertIsNone(main._soloist_login_state(log))
+            for text, expected in [
+                ("restoring session\n", None),
+                ("restoring session\nlogged in as 123\n", True),
+                ("restoring session\nlogin failed: make sure the API key is valid\n", False),
+            ]:
+                with open(log, "w") as f:
+                    f.write(text)
+                self.assertIs(main._soloist_login_state(log), expected)
+
+
 class SoloistCtlTests(unittest.TestCase):
     def test_ctl_command_uses_the_daemon_data_dir(self):
         with patch.object(main.subprocess, "run", return_value=Mock(returncode=0)) as run:
