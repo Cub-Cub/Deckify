@@ -46,11 +46,15 @@ const backendSetVolume = callable<[number], { ok: boolean; error?: string }>("se
 const backendGetDashboardUrl = callable<[], { ok: boolean; url?: string; error?: string }>("get_dashboard_url");
 const backendGetDevices = callable<[], { ok: boolean; devices?: SpotifyDevice[]; error?: string }>("get_devices");
 const backendTransferPlayback = callable<[string], { ok: boolean; error?: string }>("transfer_playback");
+const backendInstallSoloist = callable<[], { ok: boolean; version?: string; error?: string }>("install_soloist");
+
+const SOLOIST_KEY_URL = "https://developer.spotify.com/documentation/soloist/tutorials/getting-started";
+const SPOTIFY_TERMS_URL = "https://www.spotify.com/legal/end-user-agreement/";
 
 interface Settings {
   device_name: string;
-  bitrate: number;
   spotify_client_id: string;
+  soloist_api_key_set: boolean;
 }
 
 interface LibrespotEvent {
@@ -85,12 +89,6 @@ interface TrackMetadata {
   duration_ms: number;
 }
 
-const BITRATE_OPTIONS = [
-  { data: 96, label: "96 kbps" },
-  { data: 160, label: "160 kbps" },
-  { data: 320, label: "320 kbps" },
-];
-
 function playerEventToLabel(event: string | undefined, isPlaying: boolean): string {
   switch (event) {
     case "playing":
@@ -118,12 +116,15 @@ const Content: FC = () => {
   const [lastEvent, setLastEvent] = useState<LibrespotEvent | null>(null);
   const [settings, setSettings] = useState<Settings>({
     device_name: "",
-    bitrate: 320,
     spotify_client_id: "",
+    soloist_api_key_set: false,
   });
   const [toggling, setToggling] = useState(false);
   const [deviceName, setDeviceName] = useState("");
   const [savingDeviceName, setSavingDeviceName] = useState(false);
+  const [apiKey, setApiKey] = useState("");
+  const [savingApiKey, setSavingApiKey] = useState(false);
+  const [installingSoloist, setInstallingSoloist] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [needsReauth, setNeedsReauth] = useState(false);
   const [oauthLoading, setOauthLoading] = useState(false);
@@ -275,17 +276,19 @@ const handleToggle = useCallback(async (checked: boolean) => {
     }
   }, []);
 
-  const handleSettingChange = useCallback(async (key: string, value: any) => {
+  const handleSettingChange = useCallback(async (key: string, value: any): Promise<boolean> => {
     try {
       const result = await backendSetSetting(key, value);
       if (!result.ok || !result.settings) throw new Error(result.error ?? "Could not save setting");
       setSettings(result.settings);
       if (key === "device_name") setDeviceName(result.settings.device_name);
-      if ((key === "device_name" || key === "bitrate") && running) {
+      if ((key === "device_name" || key === "soloist_api_key") && running) {
         setRestartNeeded(true);
       }
+      return true;
     } catch (error) {
       toaster.toast({ title: "Deckify", body: String(error), duration: 5000 });
+      return false;
     }
   }, [running]);
 
@@ -374,17 +377,39 @@ const handleToggle = useCallback(async (checked: boolean) => {
     setRestartNeeded(false);
   }, []);
 
+  const handleInstallSoloist = useCallback(async () => {
+    setInstallingSoloist(true);
+    try {
+      const result = await backendInstallSoloist();
+      if (result.version) setBinaryFound(true);
+      if (result.ok) {
+        setError(null);
+        toaster.toast({ title: "Deckify", body: `Soloist installed (${result.version})`, duration: 5000, icon: <FaMusic /> });
+      } else {
+        toaster.toast({ title: "Deckify", body: result.error ?? "Soloist download failed", duration: 8000, icon: <FaMusic /> });
+      }
+    } catch (error) {
+      toaster.toast({ title: "Deckify", body: String(error), duration: 8000 });
+    } finally {
+      setInstallingSoloist(false);
+    }
+  }, []);
+
   const playState = lastEvent ? playerEventToLabel(lastEvent.event, isPlaying) : "Idle";
   const trackId = lastEvent?.track_id ?? "—";
   const showRichMedia = (authenticated || running) && trackMeta;
   return (
     <>
       <PanelSection title="Deckify">
-        {!binaryFound && (
+        {(!binaryFound || !settings.soloist_api_key_set) && (
           <PanelSectionRow>
             <Field
-              label="librespot Not Found"
-              description="Download the librespot binary from github.com/librespot-org/librespot/releases and place it at plugin/bin/librespot on your Steam Deck."
+              label="Soloist Setup Required"
+              description={
+                !binaryFound
+                  ? "Spotify Connect now uses Spotify Soloist. Select Download Soloist under Settings."
+                  : "Enter your Soloist API key under Settings."
+              }
             >
               <span style={{ color: "#ff4444" }}>Setup Required</span>
             </Field>
@@ -396,7 +421,7 @@ const handleToggle = useCallback(async (checked: boolean) => {
             label="Spotify Connect"
             description={running ? "Running" : "Stopped"}
             checked={running}
-            disabled={toggling || !binaryFound}
+            disabled={toggling || !binaryFound || !settings.soloist_api_key_set}
             onChange={handleToggle}
           />
         </PanelSectionRow>
@@ -608,7 +633,7 @@ const handleToggle = useCallback(async (checked: boolean) => {
           <PanelSectionRow>
             <ButtonItem
               label="Restart Required"
-              description="Settings changed. Restart librespot to apply."
+              description="Settings changed. Restart Spotify Connect to apply."
               onClick={handleRestart}
             >
               Restart Now
@@ -617,12 +642,58 @@ const handleToggle = useCallback(async (checked: boolean) => {
         )}
 
         <PanelSectionRow>
-          <DropdownItem
-            label="Audio Quality"
-            rgOptions={BITRATE_OPTIONS}
-            selectedOption={settings.bitrate}
-            onChange={(opt) => handleSettingChange("bitrate", opt.data)}
+          <ButtonItem
+            label={binaryFound ? "Update Soloist" : "Download Soloist"}
+            description="Downloads Spotify Soloist from Spotify. Builds expire after 90 days, so update when asked. By downloading you accept Spotify's Terms of Use."
+            disabled={installingSoloist}
+            onClick={handleInstallSoloist}
+          >
+            {installingSoloist ? "Downloading..." : binaryFound ? "Update" : "Download"}
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            label="Spotify Terms of Use"
+            onClick={() => Navigation.NavigateToExternalWeb(SPOTIFY_TERMS_URL)}
+          >
+            View
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <TextField
+            label="Soloist API key"
+            description={settings.soloist_api_key_set
+              ? "Saved. Enter a new key to replace it."
+              : "Generate one on the Spotify for Developers dashboard (needs Spotify Premium)."}
+            bIsPassword
+            value={apiKey}
+            disabled={savingApiKey}
+            onChange={(event) => setApiKey(event.target.value)}
           />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            label="Save API key"
+            disabled={savingApiKey || apiKey.trim() === ""}
+            onClick={async () => {
+              setSavingApiKey(true);
+              try {
+                if (await handleSettingChange("soloist_api_key", apiKey)) setApiKey("");
+              } finally {
+                setSavingApiKey(false);
+              }
+            }}
+          >
+            Save
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            label="How to get an API key"
+            onClick={() => Navigation.NavigateToExternalWeb(SOLOIST_KEY_URL)}
+          >
+            Open Guide
+          </ButtonItem>
         </PanelSectionRow>
 
       </PanelSection>

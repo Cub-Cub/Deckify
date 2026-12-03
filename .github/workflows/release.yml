@@ -4,41 +4,11 @@ on:
   push:
     tags: ["v*"]
 
-env:
-  # librespot v0.8.0 (latest tag) skips every track when Spotify's first CDN
-  # URL answers with an HTTP error (librespot-org/librespot#1722, see #14).
-  # The fix is only on librespot's dev branch, so pin that commit until a
-  # release that includes it is tagged.
-  LIBRESPOT_REF: "15e02e86c72d96dd39d548e3749f00abe39ffdde"
+# Spotify Connect is provided by Spotify Soloist, which each user downloads
+# from Spotify through the plugin (Spotify does not allow redistributing it),
+# so no player binary is built or packaged here.
 
 jobs:
-  build-librespot:
-    name: Build librespot
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout librespot
-        uses: actions/checkout@v4
-        with:
-          repository: librespot-org/librespot
-          ref: ${{ env.LIBRESPOT_REF }}
-
-      - name: Install PulseAudio dev headers
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libpulse-dev
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build
-        run: cargo build --release --no-default-features --features "pulseaudio-backend,with-libmdns,native-tls"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: librespot
-          path: target/release/librespot
-
   build-frontend:
     name: Build frontend
     runs-on: ubuntu-latest
@@ -68,7 +38,7 @@ jobs:
   release:
     name: Package & Release
     runs-on: ubuntu-latest
-    needs: [build-librespot, build-frontend]
+    needs: [build-frontend]
     permissions:
       contents: write
       issues: read
@@ -144,12 +114,6 @@ jobs:
           done
           echo "" >> notes.md
 
-      - name: Download librespot
-        uses: actions/download-artifact@v4
-        with:
-          name: librespot
-          path: artifacts/librespot
-
       - name: Download frontend
         uses: actions/download-artifact@v4
         with:
@@ -159,14 +123,11 @@ jobs:
       - name: Assemble release
         run: |
           mkdir -p staging/Deckify/dist
-          mkdir -p staging/Deckify/bin
           mkdir -p staging/Deckify/dashboard
 
           cp plugin.json main.py package.json staging/Deckify/
           cp artifacts/frontend/dist/index.js staging/Deckify/dist/
           cp -r artifacts/frontend/dashboard/dist staging/Deckify/dashboard/dist
-          cp artifacts/librespot/librespot staging/Deckify/bin/
-          chmod +x staging/Deckify/bin/librespot
 
           cd staging && tar -czf ../Deckify.tar.gz Deckify
 

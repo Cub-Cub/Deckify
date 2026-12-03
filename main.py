@@ -7,6 +7,8 @@ import secrets
 import socket
 import ssl
 import subprocess
+import tarfile
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -16,25 +18,40 @@ import decky
 
 # Decky Loader (PyInstaller) injects LD_LIBRARY_PATH pointing to its bundled
 # libs which are older than the system's.  Subprocesses like openssl and
-# librespot then load the wrong libssl/libcrypto and crash.  Strip it early.
+# Soloist then load the wrong libssl/libcrypto and crash.  Strip it early.
 os.environ.pop("LD_LIBRARY_PATH", None)
 
 SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
-LIBRESPOT_BIN = os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "librespot")
+# Spotify Soloist (official headless Spotify Connect client) replaces
+# librespot, which Spotify no longer serves audio keys to (see #14).
+# Spotify does not allow redistributing Soloist, so it is not bundled: the
+# user downloads it from Spotify's CDN through the plugin.  It lives in the
+# runtime dir so it survives plugin reinstalls.
+SOLOIST_DIR = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "soloist")
+SOLOIST_BIN = os.path.join(SOLOIST_DIR, "soloist")
+SOLOIST_DATA_DIR = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "soloist-data")
+SOLOIST_DOWNLOAD_URL = "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"
+SOLOIST_MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
+# Soloist builds stop working 90 days after their build date and exit with 10.
+SOLOIST_EXIT_EXPIRED = 10
 CACHE_DIR = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cache")
-LIBRESPOT_PID_FILE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "librespot.pid")
-LIBRESPOT_LOG_FILE = os.path.join(decky.DECKY_PLUGIN_LOG_DIR, "librespot.log")
+SOLOIST_PID_FILE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "soloist.pid")
+SOLOIST_LOG_FILE = os.path.join(decky.DECKY_PLUGIN_LOG_DIR, "soloist.log")
 SSL_CERT = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cert.pem")
 SSL_KEY = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "key.pem")
 
 DEFAULT_SETTINGS = {
     "device_name": "",
-    "bitrate": 320,
     "spotify_client_id": "",
+    "soloist_api_key": "",
 }
+# Settings that must never be logged or sent to the frontend as-is.
+SECRET_SETTINGS = ("access_token", "refresh_token", "token_expires_at",
+                   "spotify_client_id", "soloist_api_key")
 
-# PulseAudio socket for root processes (deck user UID 1000)
+# Audio servers of the deck user (UID 1000); the plugin runs as root.
 PULSE_SERVER = "unix:/run/user/1000/pulse/native"
+DECK_RUNTIME_DIR = "/run/user/1000"
 
 SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
@@ -213,6 +230,54 @@ def _parse_spotify_error(e: urllib.error.HTTPError) -> str:
         return f"Spotify API error: {e.code}"
 
 
+def _download_soloist(url: str = SOLOIST_DOWNLOAD_URL, dest: str = SOLOIST_BIN) -> None:
+    """Download the official Soloist archive and install its executable.
+
+    Only the top-level ``soloist`` regular file is extracted; the archive's
+    other members are ignored.  The new binary replaces the old one
+    atomically, so a failed download keeps the current build.
+    """
+    dest_dir = os.path.dirname(dest)
+    os.makedirs(dest_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest_dir) as tmp:
+        archive = os.path.join(tmp, "soloist.tar.gz")
+        req = urllib.request.Request(url, headers={"User-Agent": "Deckify"})
+        with urllib.request.urlopen(req, timeout=60, context=_API_SSL_CTX) as resp, \
+                open(archive, "wb") as out:
+            total = 0
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > SOLOIST_MAX_DOWNLOAD_BYTES:
+                    raise ValueError("Soloist download is unexpectedly large")
+                out.write(chunk)
+        with tarfile.open(archive, "r:gz") as tar:
+            member = next((m for m in tar.getmembers()
+                           if m.name.lstrip("./") == "soloist" and m.isfile()), None)
+            if member is None:
+                raise ValueError("Soloist archive does not contain the soloist executable")
+            src = tar.extractfile(member)
+            staged = os.path.join(tmp, "soloist")
+            with src, open(staged, "wb") as out:
+                while chunk := src.read(1024 * 1024):
+                    out.write(chunk)
+        os.chmod(staged, 0o755)
+        os.replace(staged, dest)
+
+
+def _soloist_version(binary: str = SOLOIST_BIN) -> str:
+    """Return ``soloist --version`` output; raises if the binary cannot run."""
+    result = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=15)
+    output = (result.stdout or result.stderr).strip()
+    if result.returncode == SOLOIST_EXIT_EXPIRED:
+        raise RuntimeError("This Soloist build has expired")
+    if result.returncode != 0:
+        raise RuntimeError(output or f"soloist --version exited with {result.returncode}")
+    return output.splitlines()[0] if output else "unknown"
+
+
 async def _exec(fn, *args, timeout=10):
     """Run blocking I/O in executor with asyncio-level timeout (covers DNS)."""
     try:
@@ -263,17 +328,19 @@ class Plugin:
         self._access_token = self._settings.get("access_token")
         self._refresh_token = self._settings.get("refresh_token")
         self._token_expires_at = self._settings.get("token_expires_at", 0)
-        safe_keys = {k: v for k, v in self._settings.items()
-                     if k not in ("access_token", "refresh_token", "token_expires_at", "spotify_client_id")}
+        safe_keys = {k: v for k, v in self._settings.items() if k not in SECRET_SETTINGS}
         decky.logger.info("Deckify loaded, settings: %s", safe_keys)
         await self._start_dashboard()
         if self._access_token:
             self._start_api_poll()
-        await self.start_librespot()
+        if os.path.isfile(SOLOIST_BIN) and self._settings.get("soloist_api_key"):
+            await self.start_librespot()
+        else:
+            decky.logger.info("Soloist not set up yet; not starting Spotify Connect")
 
     async def _unload(self):
         decky.logger.info("Deckify unloading")
-        await self._kill_librespot()
+        await self._kill_soloist()
         await self._stop_dashboard()
         await self._stop_oauth_server()
         await self._stop_api_poll()
@@ -281,7 +348,7 @@ class Plugin:
 
     async def _uninstall(self):
         decky.logger.info("Deckify uninstalling")
-        await self._kill_librespot()
+        await self._kill_soloist()
         await self._stop_dashboard()
         await self._stop_oauth_server()
         await self._stop_api_poll()
@@ -303,43 +370,55 @@ class Plugin:
 
     # ── Callable methods (frontend → backend) ─────────────────
 
+    # The callable names start_librespot/stop_librespot and the
+    # librespot_status/librespot_event channels are kept so the frontend
+    # contract is unchanged; they now drive Soloist.
     async def start_librespot(self) -> dict:
         if self._process and self._process.poll() is None:
             return {"ok": True, "message": "already running"}
 
-        self._kill_stale_librespot()
+        self._kill_stale_soloist()
 
-        if not os.path.isfile(LIBRESPOT_BIN):
-            msg = f"librespot binary not found at {LIBRESPOT_BIN}"
+        if not os.path.isfile(SOLOIST_BIN):
+            msg = "Spotify Soloist is not installed. Select Download Soloist in Deckify's settings."
+            decky.logger.error(msg)
+            await decky.emit("librespot_status", {"running": False, "error": msg})
+            return {"ok": False, "error": msg}
+
+        api_key = self._settings.get("soloist_api_key") or ""
+        if not api_key:
+            msg = "A Soloist API key is required. Enter it in Deckify's settings."
             decky.logger.error(msg)
             await decky.emit("librespot_status", {"running": False, "error": msg})
             return {"ok": False, "error": msg}
 
         os.makedirs(CACHE_DIR, exist_ok=True)
+        os.makedirs(SOLOIST_DATA_DIR, exist_ok=True)
 
         settings = self._settings
         cmd = [
-            LIBRESPOT_BIN,
-            "--name", settings.get("device_name") or socket.gethostname(),
-            "--device-type", "computer",
-            "--bitrate", str(settings.get("bitrate", 320)),
-            "--backend", "pulseaudio",
-            "--system-cache", CACHE_DIR,
+            SOLOIST_BIN,
+            "--device-name", settings.get("device_name") or socket.gethostname(),
+            "--api-key", api_key,
+            "--data-dir", SOLOIST_DATA_DIR,
+            "--cache-dir", CACHE_DIR,
         ]
 
         env = os.environ.copy()
         env["PULSE_SERVER"] = PULSE_SERVER
+        # Lets Soloist find the deck user's PipeWire socket.
+        env["XDG_RUNTIME_DIR"] = DECK_RUNTIME_DIR
 
-        decky.logger.info("Starting librespot: %s", " ".join(cmd))
-        # Keep librespot's own output so playback failures (e.g. tracks that
-        # fail to load and get skipped) can be diagnosed.  Truncated on each
-        # start so the file stays small.
+        logged_cmd = ["<redacted>" if arg == api_key else arg for arg in cmd]
+        decky.logger.info("Starting Soloist: %s", " ".join(logged_cmd))
+        # Keep Soloist's own output so playback failures can be diagnosed.
+        # Truncated on each start so the file stays small.
         log_file = None
         try:
-            os.makedirs(os.path.dirname(LIBRESPOT_LOG_FILE), exist_ok=True)
-            log_file = open(LIBRESPOT_LOG_FILE, "w")
+            os.makedirs(os.path.dirname(SOLOIST_LOG_FILE), exist_ok=True)
+            log_file = open(SOLOIST_LOG_FILE, "w")
         except OSError as e:
-            decky.logger.warning("Cannot open librespot log %s: %s", LIBRESPOT_LOG_FILE, e)
+            decky.logger.warning("Cannot open Soloist log %s: %s", SOLOIST_LOG_FILE, e)
         try:
             self._process = subprocess.Popen(
                 cmd,
@@ -348,7 +427,7 @@ class Plugin:
                 stderr=subprocess.STDOUT if log_file else subprocess.DEVNULL,
             )
         except Exception as e:
-            msg = f"Failed to start librespot: {e}"
+            msg = f"Failed to start Soloist: {e}"
             decky.logger.error(msg)
             await decky.emit("librespot_status", {"running": False, "error": msg})
             return {"ok": False, "error": msg}
@@ -362,15 +441,42 @@ class Plugin:
         self._write_pid(self._process.pid)
         self._start_monitor()
         await decky.emit("librespot_status", {"running": True, "error": None})
-        decky.logger.info("librespot started, pid=%d", self._process.pid)
+        decky.logger.info("Soloist started, pid=%d", self._process.pid)
         return {"ok": True, "pid": self._process.pid}
 
     async def stop_librespot(self) -> dict:
         await self._stop_monitor()
-        await self._kill_librespot()
+        await self._kill_soloist()
         self._last_event = None
         await decky.emit("librespot_status", {"running": False, "error": None})
         return {"ok": True}
+
+    def _public_settings(self) -> dict:
+        """Settings safe to hand to the frontend (no tokens or API key)."""
+        public = {k: v for k, v in self._settings.items()
+                  if k in ("device_name", "spotify_client_id")}
+        public["soloist_api_key_set"] = bool(self._settings.get("soloist_api_key"))
+        return public
+
+    async def install_soloist(self) -> dict:
+        """Download (or update) Soloist from Spotify and restart it if it was running."""
+        was_running = self._process is not None and self._process.poll() is None
+        decky.logger.info("Downloading Soloist from %s", SOLOIST_DOWNLOAD_URL)
+        try:
+            await _exec(_download_soloist, timeout=300)
+            version = await _exec(_soloist_version, timeout=30)
+        except Exception as e:
+            msg = f"Soloist download failed: {e}"
+            decky.logger.error(msg)
+            return {"ok": False, "error": msg}
+        decky.logger.info("Installed Soloist: %s", version)
+        if was_running:
+            await self.stop_librespot()
+        if was_running or (self._settings.get("soloist_api_key") and self._process is None):
+            result = await self.start_librespot()
+            if not result.get("ok"):
+                return {"ok": False, "version": version, "error": result.get("error")}
+        return {"ok": True, "version": version}
 
     async def get_status(self) -> dict:
         running = self._process is not None and self._process.poll() is None
@@ -379,9 +485,8 @@ class Plugin:
         duration_ms = self._last_event.get("duration_ms", 0) if self._last_event else 0
         return {
             "running": running,
-            "binary_found": os.path.isfile(LIBRESPOT_BIN),
-            "settings": {k: v for k, v in self._settings.items()
-                         if k in ("device_name", "bitrate", "spotify_client_id")},
+            "binary_found": os.path.isfile(SOLOIST_BIN),
+            "settings": self._public_settings(),
             "last_event": self._last_event,
             "track_meta": self._track_meta,
             "volume": self._poll_volume,
@@ -392,7 +497,7 @@ class Plugin:
         }
 
     async def get_settings(self) -> dict:
-        return dict(self._settings)
+        return self._public_settings()
 
     async def set_setting(self, key: str, value) -> dict:
         if key not in DEFAULT_SETTINGS:
@@ -402,10 +507,17 @@ class Plugin:
                 return {"ok": False, "error": "Device name must be text without control characters"}
             value = value.strip()
             self._settings["device_name_customized"] = True
+        if key == "soloist_api_key":
+            if not isinstance(value, str):
+                return {"ok": False, "error": "API key must be text"}
+            value = value.strip()
+            if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+                return {"ok": False, "error": "API key must not contain spaces or control characters"}
         self._settings[key] = value
         _save_settings(self._settings)
-        decky.logger.info("Setting updated: %s = %s", key, value)
-        return {"ok": True, "settings": dict(self._settings)}
+        shown = "<redacted>" if key in SECRET_SETTINGS else value
+        decky.logger.info("Setting updated: %s = %s", key, shown)
+        return {"ok": True, "settings": self._public_settings()}
 
     # ── Playback control callable methods ────────────────────────
 
@@ -1109,7 +1221,7 @@ class Plugin:
 
     # ── Internal helpers ───────────────────────────────────────
 
-    async def _kill_librespot(self):
+    async def _kill_soloist(self):
         proc = self._process
         if proc is None:
             return
@@ -1119,7 +1231,7 @@ class Plugin:
             self._clear_pid()
             return
 
-        decky.logger.info("Stopping librespot pid=%d", proc.pid)
+        decky.logger.info("Stopping Soloist pid=%d", proc.pid)
         try:
             proc.terminate()
         except ProcessLookupError:
@@ -1129,7 +1241,7 @@ class Plugin:
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            decky.logger.warning("librespot did not exit, sending SIGKILL")
+            decky.logger.warning("Soloist did not exit, sending SIGKILL")
             try:
                 proc.kill()
             except ProcessLookupError:
@@ -1137,10 +1249,10 @@ class Plugin:
             proc.wait(timeout=3)
         self._clear_pid()
 
-    def _kill_stale_librespot(self):
-        """Kill orphan librespot left by a previous plugin instance via PID file."""
+    def _kill_stale_soloist(self):
+        """Kill orphan Soloist left by a previous plugin instance via PID file."""
         try:
-            with open(LIBRESPOT_PID_FILE, "r") as f:
+            with open(SOLOIST_PID_FILE, "r") as f:
                 old_pid = int(f.read().strip())
         except (FileNotFoundError, ValueError):
             return
@@ -1149,7 +1261,7 @@ class Plugin:
         except ProcessLookupError:
             self._clear_pid()
             return
-        decky.logger.info("Killing stale librespot pid=%d", old_pid)
+        decky.logger.info("Killing stale Soloist pid=%d", old_pid)
         try:
             os.kill(old_pid, 15)  # SIGTERM
         except ProcessLookupError:
@@ -1158,14 +1270,14 @@ class Plugin:
 
     @staticmethod
     def _write_pid(pid: int):
-        os.makedirs(os.path.dirname(LIBRESPOT_PID_FILE), exist_ok=True)
-        with open(LIBRESPOT_PID_FILE, "w") as f:
+        os.makedirs(os.path.dirname(SOLOIST_PID_FILE), exist_ok=True)
+        with open(SOLOIST_PID_FILE, "w") as f:
             f.write(str(pid))
 
     @staticmethod
     def _clear_pid():
         try:
-            os.remove(LIBRESPOT_PID_FILE)
+            os.remove(SOLOIST_PID_FILE)
         except FileNotFoundError:
             pass
 
@@ -1530,7 +1642,7 @@ class Plugin:
         return True
 
     async def _boost_pa_volume(self):
-        """Set librespot's PulseAudio sink-input to 150% for audible volume."""
+        """Set Soloist's PulseAudio sink-input to 150% for audible volume."""
         if not self._process:
             return
         pid = self._process.pid
@@ -1569,7 +1681,7 @@ class Plugin:
             decky.logger.warning("Failed to boost PA volume: %s", e)
 
     async def _monitor_process(self):
-        """Monitor librespot process health and detect system sleep/wake."""
+        """Monitor Soloist process health and detect system sleep/wake."""
         self._stable_start = time.time()
         last_tick = time.time()
         MAX_CRASHES = 5
@@ -1585,9 +1697,9 @@ class Plugin:
 
                 if elapsed > SUSPEND_THRESHOLD and self._process and self._process.poll() is None:
                     decky.logger.info(
-                        "System wake detected (gap=%.0fs), restarting librespot", elapsed,
+                        "System wake detected (gap=%.0fs), restarting Soloist", elapsed,
                     )
-                    await self._kill_librespot()
+                    await self._kill_soloist()
                     await self.start_librespot()
                     self._crash_timestamps.clear()
                     self._stable_start = time.time()
@@ -1597,7 +1709,15 @@ class Plugin:
                 if self._process and self._process.poll() is not None:
                     rc = self._process.returncode
                     self._process = None
-                    msg = f"librespot exited unexpectedly (code {rc})"
+                    self._clear_pid()
+                    if rc == SOLOIST_EXIT_EXPIRED:
+                        # Restarting cannot help: the build itself is too old.
+                        msg = ("This Soloist build has expired. "
+                               "Select Update Soloist in Deckify's settings.")
+                        decky.logger.error(msg)
+                        await decky.emit("librespot_status", {"running": False, "error": msg})
+                        break
+                    msg = f"Soloist exited unexpectedly (code {rc})"
                     decky.logger.error(msg)
 
                     now = time.time()
@@ -1646,7 +1766,7 @@ class Plugin:
             pass
 
     async def _poll_api_loop(self):
-        """Poll Spotify Web API for playback state, independent of librespot process."""
+        """Poll Spotify Web API for playback state, independent of the Soloist process."""
         try:
             while True:
                 await self._poll_playback()

@@ -34,7 +34,8 @@ curl -fSL -o "$TMPDIR/Deckify.tar.gz" "$DOWNLOAD_URL"
 sudo rm -rf "$INSTALL_DIR"
 sudo tar -xzf "$TMPDIR/Deckify.tar.gz" -C "$PLUGIN_DIR"
 sudo chown -R "$USER:$USER" "$INSTALL_DIR"
-sudo chmod +x "$INSTALL_DIR/bin/librespot"
+# Releases before Soloist shipped a bundled librespot binary.
+if [ -f "$INSTALL_DIR/bin/librespot" ]; then sudo chmod +x "$INSTALL_DIR/bin/librespot"; fi
 
 # Restart plugin loader
 echo "Restarting Decky plugin loader..."

@@ -53,19 +53,22 @@ class DeviceNameTests(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.subTest(name=saved_name, hostname=hostname):
                 plugin = main.Plugin()
-                plugin._settings = {**main.DEFAULT_SETTINGS, "device_name": saved_name}
+                plugin._settings = {**main.DEFAULT_SETTINGS, "device_name": saved_name,
+                                    "soloist_api_key": "test-key"}
                 process = Mock(pid=123)
                 with patch.object(main.socket, "gethostname", return_value=hostname), \
                         patch.object(main, "CACHE_DIR", self.directory), \
+                        patch.object(main, "SOLOIST_DATA_DIR", self.directory), \
+                        patch.object(main, "SOLOIST_LOG_FILE", str(Path(self.directory, "soloist.log"))), \
                         patch.object(main.os.path, "isfile", return_value=True), \
                         patch.object(main.subprocess, "Popen", return_value=process) as popen, \
-                        patch.object(plugin, "_kill_stale_librespot"), \
+                        patch.object(plugin, "_kill_stale_soloist"), \
                         patch.object(plugin, "_write_pid"), \
                         patch.object(plugin, "_start_monitor"), \
                         patch.object(main.decky, "emit", new=AsyncMock()):
                     self.assertTrue((await plugin.start_librespot())["ok"])
                 command = popen.call_args.args[0]
-                self.assertEqual(command[command.index("--name") + 1], expected)
+                self.assertEqual(command[command.index("--device-name") + 1], expected)
 
     def test_new_install_uses_automatic_mode(self):
         self.assertEqual(main._load_settings()["device_name"], "")
