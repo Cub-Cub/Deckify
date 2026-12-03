@@ -23,6 +23,7 @@ SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
 LIBRESPOT_BIN = os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "librespot")
 CACHE_DIR = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cache")
 LIBRESPOT_PID_FILE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "librespot.pid")
+LIBRESPOT_LOG_FILE = os.path.join(decky.DECKY_PLUGIN_LOG_DIR, "librespot.log")
 SSL_CERT = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cert.pem")
 SSL_KEY = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "key.pem")
 
@@ -330,18 +331,31 @@ class Plugin:
         env["PULSE_SERVER"] = PULSE_SERVER
 
         decky.logger.info("Starting librespot: %s", " ".join(cmd))
+        # Keep librespot's own output so playback failures (e.g. tracks that
+        # fail to load and get skipped) can be diagnosed.  Truncated on each
+        # start so the file stays small.
+        log_file = None
+        try:
+            os.makedirs(os.path.dirname(LIBRESPOT_LOG_FILE), exist_ok=True)
+            log_file = open(LIBRESPOT_LOG_FILE, "w")
+        except OSError as e:
+            decky.logger.warning("Cannot open librespot log %s: %s", LIBRESPOT_LOG_FILE, e)
         try:
             self._process = subprocess.Popen(
                 cmd,
                 env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=log_file or subprocess.DEVNULL,
+                stderr=subprocess.STDOUT if log_file else subprocess.DEVNULL,
             )
         except Exception as e:
             msg = f"Failed to start librespot: {e}"
             decky.logger.error(msg)
             await decky.emit("librespot_status", {"running": False, "error": msg})
             return {"ok": False, "error": msg}
+        finally:
+            # The child holds its own copy of the descriptor.
+            if log_file:
+                log_file.close()
 
         self._last_event = None
         self._pa_volume_boosted = False
