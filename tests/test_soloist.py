@@ -33,6 +33,7 @@ class SoloistStartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command[command.index("--api-key") + 1], "secret-key")
         self.assertEqual(command[command.index("--data-dir") + 1], main.SOLOIST_DATA_DIR)
         self.assertEqual(command[command.index("--cache-dir") + 1], main.CACHE_DIR)
+        self.assertEqual(command[command.index("--ws") + 1], "127.0.0.1:0")
         env = popen.call_args.kwargs["env"]
         self.assertEqual(env["PULSE_SERVER"], main.PULSE_SERVER)
         self.assertEqual(env["XDG_RUNTIME_DIR"], main.DECK_RUNTIME_DIR)
@@ -118,6 +119,85 @@ class SoloistSettingsTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(value=value):
                 self.assertFalse((await self.plugin.set_setting("soloist_api_key", value))["ok"])
                 self.assertEqual(self.plugin._settings["soloist_api_key"], "")
+
+
+class LocalDeviceTests(unittest.IsolatedAsyncioTestCase):
+    """The Deck is offered and activated even when Spotify does not list it."""
+
+    def setUp(self):
+        self.plugin = main.Plugin()
+        self.plugin._settings = {**main.DEFAULT_SETTINGS, "device_name": "Gamer"}
+        self.plugin._process = Mock(poll=Mock(return_value=None))
+        self.plugin._ensure_token = AsyncMock(return_value="token")
+        self.enterContext(patch.object(main.decky, "logger", new=Mock()))
+        self.ctl = self.enterContext(patch.object(main, "_soloist_ctl"))
+        self.enterContext(patch.object(main.asyncio, "sleep", new=AsyncMock()))
+        self.listed = []
+        self.calls = []
+
+        def api(endpoint, token, method="GET", params=None, body=None):
+            self.calls.append((endpoint, method, params))
+            if endpoint == "me/player/devices":
+                return {"devices": list(self.listed)}
+            return None
+
+        self.api = self.enterContext(patch.object(main, "_spotify_api_request", side_effect=api))
+
+    async def test_unlisted_deck_is_offered(self):
+        self.listed = [{"id": "phone", "name": "Phone"}]
+        devices = (await self.plugin.get_devices())["devices"]
+        self.assertEqual([d["id"] for d in devices], ["phone", main.LOCAL_DEVICE_ID])
+        self.assertEqual(devices[1]["name"], "Gamer")
+
+    async def test_listed_deck_is_not_duplicated(self):
+        self.listed = [{"id": "deck", "name": "gamer"}]
+        devices = (await self.plugin.get_devices())["devices"]
+        self.assertEqual([d["id"] for d in devices], ["deck"])
+
+    async def test_deck_is_not_offered_when_soloist_is_stopped(self):
+        self.plugin._process = None
+        self.assertEqual((await self.plugin.get_devices())["devices"], [])
+
+    async def test_choosing_the_deck_activates_soloist(self):
+        self.ctl.side_effect = lambda command: self.listed.append({"id": "deck", "name": "Gamer"})
+        self.assertEqual(await self.plugin.transfer_playback(main.LOCAL_DEVICE_ID), {"ok": True})
+        self.ctl.assert_called_once_with("activate")
+        self.assertNotIn(("me/player", "PUT", None), self.calls)
+
+    async def test_failed_activation_is_reported(self):
+        self.ctl.side_effect = RuntimeError("no daemon")
+        result = await self.plugin.transfer_playback(main.LOCAL_DEVICE_ID)
+        self.assertFalse(result["ok"])
+        self.assertIn("no daemon", result["error"])
+
+    async def test_play_on_the_deck_targets_its_real_id(self):
+        self.ctl.side_effect = lambda command: self.listed.append({"id": "deck", "name": "Gamer"})
+        self.assertTrue((await self.plugin.control_playback("play", main.LOCAL_DEVICE_ID))["ok"])
+        self.assertIn(("me/player/play", "PUT", {"device_id": "deck"}), self.calls)
+
+    async def test_play_tracks_without_active_device_activates_deck_and_retries(self):
+        attempts = []
+
+        def api(endpoint, token, method="GET", params=None, body=None):
+            if endpoint == "me/player/play":
+                attempts.append(params)
+                if len(attempts) == 1:
+                    raise main.urllib.error.HTTPError(endpoint, 404, "Not Found", {}, None)
+                return None
+            return {"devices": list(self.listed)}
+
+        self.api.side_effect = api
+        self.ctl.side_effect = lambda command: self.listed.append({"id": "deck", "name": "Gamer"})
+        result = await self.plugin.play_tracks(context_uri="spotify:playlist:x")
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(attempts, [None, {"device_id": "deck"}])
+
+
+class SoloistCtlTests(unittest.TestCase):
+    def test_ctl_command_uses_the_daemon_data_dir(self):
+        with patch.object(main.subprocess, "run", return_value=Mock(returncode=0)) as run:
+            main._soloist_ctl("activate", binary="/bin/soloist", data_dir="/data")
+        self.assertEqual(run.call_args.args[0], ["/bin/soloist", "ctl", "activate", "--data-dir", "/data"])
 
 
 def _archive(members: dict) -> bytes:

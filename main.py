@@ -34,6 +34,13 @@ SOLOIST_DOWNLOAD_URL = "https://soloist-builds.spotifycdn.com/soloist_release_x8
 SOLOIST_MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 # Soloist builds stop working 90 days after their build date and exit with 10.
 SOLOIST_EXIT_EXPIRED = 10
+# Soloist's local control API (used by `soloist ctl`).  Port 0 lets the OS
+# pick a free port; Soloist writes it to ws.addr/ws.port in its data dir.
+SOLOIST_WS_LISTEN = "127.0.0.1:0"
+# Spotify's device list omits a logged-in Soloist until it has been the
+# active device once, so the Deck is offered under this placeholder id and
+# activated locally when chosen.
+LOCAL_DEVICE_ID = "deckify-local"
 CACHE_DIR = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cache")
 SOLOIST_PID_FILE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "soloist.pid")
 SOLOIST_LOG_FILE = os.path.join(decky.DECKY_PLUGIN_LOG_DIR, "soloist.log")
@@ -278,6 +285,17 @@ def _soloist_version(binary: str = SOLOIST_BIN) -> str:
     return output.splitlines()[0] if output else "unknown"
 
 
+def _soloist_ctl(command: str, binary: str = SOLOIST_BIN, data_dir: str = SOLOIST_DATA_DIR) -> None:
+    """Run ``soloist ctl <command>`` against the running daemon."""
+    result = subprocess.run(
+        [binary, "ctl", command, "--data-dir", data_dir],
+        capture_output=True, text=True, timeout=15,
+    )
+    if result.returncode != 0:
+        output = (result.stderr or result.stdout).strip()
+        raise RuntimeError(output or f"soloist ctl {command} exited with {result.returncode}")
+
+
 async def _exec(fn, *args, timeout=10):
     """Run blocking I/O in executor with asyncio-level timeout (covers DNS)."""
     try:
@@ -402,6 +420,7 @@ class Plugin:
             "--api-key", api_key,
             "--data-dir", SOLOIST_DATA_DIR,
             "--cache-dir", CACHE_DIR,
+            "--ws", SOLOIST_WS_LISTEN,
         ]
 
         env = os.environ.copy()
@@ -536,6 +555,12 @@ class Plugin:
         if action not in action_map:
             return {"ok": False, "error": f"Unknown action: {action}"}
 
+        if device_id == LOCAL_DEVICE_ID:
+            activated = await self._activate_local_device(token)
+            if not activated["ok"]:
+                return activated
+            device_id = activated.get("device_id", "")
+
         method, endpoint = action_map[action]
         params = {"device_id": device_id} if device_id else None
         try:
@@ -561,6 +586,14 @@ class Plugin:
                     decky.logger.info("No device_id provided, picked %s (%s)", devices[0].get("name"), device_id)
             except Exception as e:
                 decky.logger.error("Failed to fetch devices for auto-transfer: %s", e)
+        if not device_id and self._soloist_running():
+            # Nothing is listed after a restart until the Deck is activated.
+            activated = await self._activate_local_device(token)
+            if not activated["ok"]:
+                return activated
+            device_id = activated.get("device_id", "")
+            if not device_id:
+                return {"ok": True}
         if not device_id:
             return {"ok": False, "error": "No active device — connect via Spotify app first"}
         try:
@@ -894,9 +927,21 @@ class Plugin:
                 body["uris"] = uris
                 if position > 0:
                     body["offset"] = {"position": position}
-            await _exec(
-                _spotify_api_request, "me/player/play", token, "PUT", None, body,
-            )
+            try:
+                await _exec(
+                    _spotify_api_request, "me/player/play", token, "PUT", None, body,
+                )
+            except urllib.error.HTTPError as e:
+                if e.code != 404 or not self._soloist_running():
+                    raise
+                # No active device: make the Deck active and try once more.
+                activated = await self._activate_local_device(token)
+                if not activated["ok"]:
+                    return activated
+                params = {"device_id": activated["device_id"]} if activated.get("device_id") else None
+                await _exec(
+                    _spotify_api_request, "me/player/play", token, "PUT", params, body,
+                )
             return {"ok": True}
         except urllib.error.HTTPError as e:
             if e.code == 404:
@@ -915,6 +960,14 @@ class Plugin:
         try:
             data = await _exec(_spotify_api_request, "me/player/devices", token)
             devices = data.get("devices", []) if data else []
+            if self._soloist_running() and self._find_local_device(devices) is None:
+                devices.append({
+                    "id": LOCAL_DEVICE_ID,
+                    "name": self._local_device_name(),
+                    "type": "Computer",
+                    "is_active": False,
+                    "volume_percent": None,
+                })
             return {"ok": True, "devices": devices}
         except Exception as e:
             decky.logger.error("get_devices failed: %s", e)
@@ -924,6 +977,9 @@ class Plugin:
         token = await self._ensure_token()
         if not token:
             return {"ok": False, "error": "Not authenticated"}
+        if device_id == LOCAL_DEVICE_ID:
+            activated = await self._activate_local_device(token)
+            return {"ok": True} if activated["ok"] else activated
         try:
             await _exec(
                 _spotify_api_request, "me/player", token, "PUT", None,
@@ -935,6 +991,43 @@ class Plugin:
         except Exception as e:
             decky.logger.error("transfer_playback failed: %s", e)
             return {"ok": False, "error": str(e)}
+
+    def _soloist_running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def _local_device_name(self) -> str:
+        return self._settings.get("device_name") or socket.gethostname()
+
+    def _find_local_device(self, devices: list) -> dict | None:
+        name = self._local_device_name().casefold()
+        return next((d for d in devices if (d.get("name") or "").casefold() == name), None)
+
+    async def _activate_local_device(self, token: str) -> dict:
+        """Make the Deck's Soloist the active Connect device.
+
+        Returns the device's real Spotify id once the Web API lists it, so
+        callers can target it; the id is omitted if it does not show up in
+        time (the device is still active, so untargeted calls reach it).
+        """
+        if not self._soloist_running():
+            return {"ok": False, "error": "Spotify Connect is not running on this Deck"}
+        decky.logger.info("Activating the local Soloist device")
+        try:
+            await _exec(_soloist_ctl, "activate", timeout=20)
+        except Exception as e:
+            decky.logger.error("soloist ctl activate failed: %s", e)
+            return {"ok": False, "error": f"Could not activate this Deck: {e}"}
+        for _ in range(10):
+            try:
+                data = await _exec(_spotify_api_request, "me/player/devices", token)
+                device = self._find_local_device(data.get("devices", []) if data else [])
+                if device and device.get("id"):
+                    return {"ok": True, "device_id": device["id"]}
+            except Exception as e:
+                decky.logger.warning("Device lookup after activation failed: %s", e)
+            await asyncio.sleep(0.5)
+        decky.logger.warning("Activated Soloist did not appear in the device list")
+        return {"ok": True}
 
     # ── OAuth callable methods ─────────────────────────────────
 
